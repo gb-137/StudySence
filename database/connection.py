@@ -19,6 +19,10 @@ from supabase import Client, create_client
 # The name under which each browser tab keeps its own logged-in client.
 SESSION_KEY = "supabase_client"
 
+# The two possible results of sign_up().
+SIGNUP_LOGGED_IN = "logged_in"
+SIGNUP_CONFIRM_EMAIL = "confirm_email"
+
 
 class ConfigError(Exception):
     """Raised when the Supabase secrets are missing or unsafe."""
@@ -137,6 +141,47 @@ def sign_in(email, password):
 
     st.session_state[SESSION_KEY] = client
     return response.user.email
+
+
+def sign_up(email, password):
+    """
+    Create a new account with email and password.
+
+    Returns SIGNUP_LOGGED_IN if Supabase logged the new user in at once
+    (email confirmation is switched off in Supabase), or
+    SIGNUP_CONFIRM_EMAIL if the user must confirm by email first.
+
+    The password is NOT saved anywhere.
+    """
+    email = (email or "").strip()
+    if not email or not password:
+        raise AuthError("Please enter both your email and password.")
+
+    client = _create_new_client()
+    try:
+        response = client.auth.sign_up(
+            {"email": email, "password": password}
+        )
+    except Exception:
+        # The real error is hidden on purpose. The usual causes are an
+        # email that is already registered, a password that is too
+        # short, or too many sign-up attempts in a short time.
+        raise AuthError(
+            "Could not create the account. If you already have one, "
+            "use the Login tab. Otherwise check your email address and "
+            "use a longer password, or try again in a few minutes."
+        ) from None
+
+    if response is None or response.user is None:
+        raise AuthError("Could not create the account. Please try again.")
+
+    if response.session is not None:
+        # Confirmation is off: the new user is already logged in.
+        st.session_state[SESSION_KEY] = client
+        return SIGNUP_LOGGED_IN
+
+    # Confirmation is on: no login yet, so we save nothing.
+    return SIGNUP_CONFIRM_EMAIL
 
 
 def sign_out():
