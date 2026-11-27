@@ -1,0 +1,23 @@
+# ---- Secrets: NEVER upload these ----
+.env
+.streamlit/secrets.toml
+
+# ---- Python junk ----
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# ---- Replit junk ----
+.cache/
+.local/
+.upm/
+.config/
+
+# ---- Exported backups may contain your personal data ----
+*.zip
+*.csv
+
+# ---- Misc ----
+.DS_Store
