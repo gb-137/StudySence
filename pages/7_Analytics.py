@@ -15,6 +15,11 @@ Security means each user only sees their own rows.
 All calculations are in utils/analytics.py. "Today" and every day are in
 the user's timezone (Asia/Kolkata unless the settings say otherwise).
 
+Archived subjects: study time, study plans and attendance keep their
+history (archived subjects are included). The Assignments section is a
+"to do" list, so it counts active subjects only, the same rule as the
+Dashboard (utils.analytics.active_only).
+
 Not shown, because the data does not exist: marks percentages (there is no
 maximum-marks column) and on-time submission rates (there is no
 submitted-date column).
@@ -329,8 +334,9 @@ def render_attendance(stats, info):
 def render_assignments(summary, upcoming, info):
     ui.section_title("Assignments")
     if summary["total"] == 0:
-        ui.empty_state("No assignments yet.", icon="📝")
+        ui.empty_state("No assignments for your active subjects.", icon="📝")
         return
+    st.caption("Active subjects only. Archived subjects are not counted.")
     ui.metric_row(
         [
             ("Overdue", str(summary["overdue"]), "Not submitted, past due"),
@@ -421,7 +427,10 @@ def main():
     )
     plans_summary = analytics.plan_summary(plans, first_day, today)
     stats = analytics.attendance_summary(records)
-    assignment_stats = analytics.assignment_summary(assignments, today)
+    # Assignments are "to do" items: only active subjects' work counts
+    # (the Dashboard uses the same rule). Study and attendance keep history.
+    active_assignments = analytics.active_only(assignments, info)
+    assignment_stats = analytics.assignment_summary(active_assignments, today)
 
     highlights = analytics.make_insights(
         week_seconds=sum(by_subject_week.values()),
@@ -441,10 +450,10 @@ def main():
     render_attendance(stats, info)
     render_assignments(
         assignment_stats,
-        analytics.next_assignments(assignments, today),
+        analytics.next_assignments(active_assignments, today),
         info,
     )
 
 
 main()
-  
+
