@@ -446,8 +446,6 @@ def main():
     if not subjects:
         ui.empty_state(
               "No subjects yet. Open 'Add a subject' above to create your first one.")
-
-        )
         return
 
     for subject in subjects:
