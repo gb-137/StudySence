@@ -20,12 +20,15 @@ Not calculated, because the data does not exist: marks percentages
 (there is no maximum-marks column) and on-time submission rates (there is
 no submitted-date column).
 
+The last section (Dashboard) also serves the dashboard on the home page:
+today's classes, and keeping archived subjects out of "to do" figures.
+
 Every function accepts empty lists and rows with missing values.
 Days always mean days in the user's timezone.
 """
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 from utils import helpers
 
@@ -406,3 +409,107 @@ def make_insights(week_seconds, weekly_goal_minutes, range_seconds, days,
             + " passed without being marked done or skipped."
         )
     return lines
+
+
+# ---------------------------------------------------------------------------
+# Dashboard (home page)
+# ---------------------------------------------------------------------------
+
+def parse_clock(value):
+    """A database time such as '09:00:00' as a time(9, 0), or None."""
+    if isinstance(value, time):
+        return value.replace(second=0, microsecond=0, tzinfo=None)
+    try:
+        parsed = time.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed.replace(second=0, microsecond=0, tzinfo=None)
+
+
+def active_only(rows, info):
+    """
+    Keep only rows whose subject is active (not archived). Rows whose
+    subject is not in `info` are dropped as well. Use this for "to do"
+    figures; history totals keep archived subjects.
+    """
+    kept = []
+    for row in rows:
+        subject = info.get(str(row.get("subject_id")))
+        if subject is not None and not subject["archived"]:
+            kept.append(row)
+    return kept
+
+
+def attendance_on(records, day):
+    """
+    {subject_id: status} for one day. Attendance is one record per
+    subject per date, so it covers every class of that subject that day.
+    """
+    result = {}
+    for record in records:
+        if parse_day(record.get("class_date")) != day:
+            continue
+        if record.get("status") in ATTENDANCE_STATUSES:
+            result[str(record.get("subject_id"))] = record["status"]
+    return result
+
+
+def classes_on_day(entries, info, attendance_by_subject, weekday=None):
+    """
+    The day's timetable entries of ACTIVE subjects, earliest first, as
+    dictionaries: subject_id, name, color, start, end, room, type,
+    status, cancelled, marked.
+
+    A class is 'cancelled' when that subject's attendance for the day is
+    'cancelled'. 'marked' means present or absent. Entries of archived
+    subjects are left out. If `weekday` (0 = Monday) is given, entries
+    for other days are skipped too.
+    """
+    items = []
+    for entry in entries:
+        if weekday is not None and entry.get("day_of_week") != weekday:
+            continue
+        sid = str(entry.get("subject_id"))
+        subject = info.get(sid)
+        if subject is None or subject["archived"]:
+            continue
+        status = attendance_by_subject.get(sid)
+        items.append({
+            "subject_id": sid,
+            "name": subject["name"],
+            "color": subject["color"],
+            "start": parse_clock(entry.get("start_time")),
+            "end": parse_clock(entry.get("end_time")),
+            "room": entry.get("room") or "",
+            "type": entry.get("entry_type") or "class",
+            "status": status,
+            "cancelled": status == "cancelled",
+            "marked": status in ("present", "absent"),
+        })
+    items.sort(
+        key=lambda item: (
+            item["start"] is None,
+            item["start"] or time.min,
+            item["name"].lower(),
+        )
+    )
+    return items
+
+
+def class_summary(classes):
+    """
+    scheduled  classes that are NOT cancelled (cancelled ones never count)
+    cancelled  classes cancelled today
+    subjects   subjects with at least one scheduled class
+    marked     of those subjects, how many have present/absent marked
+    """
+    scheduled = [item for item in classes if not item["cancelled"]]
+    subjects = {item["subject_id"] for item in scheduled}
+    marked = {item["subject_id"] for item in scheduled if item["marked"]}
+    return {
+        "scheduled": len(scheduled),
+        "cancelled": len(classes) - len(scheduled),
+        "subjects": len(subjects),
+        "marked": len(marked),
+    }
+
