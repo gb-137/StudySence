@@ -464,8 +464,6 @@ def update_user_settings(values):
     if not rows:
         raise DatabaseError("Settings were not found. Please log in again.")
     return rows[0]
-
-
 # ---------------------------------------------------------------------
 # subjects
 # ---------------------------------------------------------------------
@@ -907,7 +905,6 @@ def update_plan(plan_id, values):
 def delete_plan(plan_id):
     """Delete a study plan."""
     return delete_row("study_plans", plan_id)
-
 
 # ---------------------------------------------------------------------
 # attendance_records (one record per subject per date)
