@@ -15,6 +15,7 @@ Pages and services should call the functions in this file, and should
 not talk to Supabase directly.
 """
 
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from uuid import UUID
@@ -74,8 +75,11 @@ TABLE_COLUMNS = {
         "subject_id", "title", "planned_date", "start_time", "end_time",
         "status",
     },
+    # class_type, start_time, end_time and timetable_entry_id come from
+    # migration 003 (Attendance 2.0).
     "attendance_records": {
         "subject_id", "class_date", "status",
+        "class_type", "start_time", "end_time", "timetable_entry_id",
     },
     "assignments": {
         "subject_id", "title", "description", "due_date", "priority",
@@ -93,6 +97,7 @@ CHOICES = {
     ("study_sessions", "source"): {"timer", "manual"},
     ("study_plans", "status"): {"planned", "done", "skipped"},
     ("attendance_records", "status"): {"present", "absent", "cancelled"},
+    ("attendance_records", "class_type"): {"regular", "extra"},
     ("assignments", "priority"): {"low", "medium", "high"},
     ("assignments", "status"): {"pending", "in_progress", "submitted"},
 }
@@ -216,6 +221,8 @@ def _prepare_values(table, values):
     for column, value in values.items():
         if column == "subject_id":
             value = _check_uuid(value, "subject_id")
+        if column == "timetable_entry_id" and value is not None:
+            value = _check_uuid(value, "timetable_entry_id")
         choices = CHOICES.get((table, column))
         if choices is not None and value not in choices:
             raise ValueError(
@@ -303,6 +310,8 @@ def _build_select(table, filters, gte, lte, order_by, descending):
         _check_column(table, column)
         if column in ("id", "subject_id"):
             value = _check_uuid(value, column)
+        elif column == "timetable_entry_id" and value is not None:
+            value = _check_uuid(value, column)  # None means "is empty"
         if value is None:
             query = query.is_(column, "null")  # "column is empty"
         else:
@@ -907,10 +916,207 @@ def delete_plan(plan_id):
     return delete_row("study_plans", plan_id)
 
 # ---------------------------------------------------------------------
-# attendance_records (one record per subject per date)
+# attendance_records
+#
+# Attendance 2.0 (migration 003) lets one subject have SEVERAL class
+# records on one date. Each record is one class period:
+#   class_type          "regular" or "extra" (separate from status)
+#   start_time/end_time both given, or both empty
+#   timetable_entry_id  optional ADVISORY link to a timetable entry.
+#                       It is NOT a foreign key, so these functions
+#                       check at write time that the entry is yours and
+#                       belongs to the same subject.
+#
+# A record with no times is called UNTIMED. Every row that existed
+# before migration 003 is untimed, regular and unlinked. Their times
+# and types are never guessed.
+#
+# Two groups of functions:
+#   * Legacy whole-day functions: list_attendance, set_attendance,
+#     delete_attendance. set_attendance and delete_attendance only ever
+#     touch UNTIMED records, so they can never overwrite a timed class.
+#   * Class-period functions: add_attendance_class,
+#     add_attendance_classes, list_attendance_classes,
+#     get_attendance_class, edit_attendance_class,
+#     set_attendance_class_status, delete_attendance_class and the two
+#     find_ functions. These work on any record.
+#
+# Until migration 004 removes the old "one record per subject per date"
+# rule, the database still refuses a second record for the same subject
+# and date, whatever its times.
 # ---------------------------------------------------------------------
+ATTENDANCE_ITEM_FIELDS = (
+    "subject_id", "class_date", "status", "class_type",
+    "start_time", "end_time", "timetable_entry_id",
+)
+
+ATTENDANCE_CONFLICT_MESSAGE = (
+    "That class is already recorded (same subject, date and start time, "
+    "or the same timetable entry on that date). Until migration 004 is "
+    "applied, the database also allows only ONE attendance record per "
+    "subject per date."
+)
+
+
+@dataclass
+class AttendanceBatchResult:
+    """
+    What add_attendance_classes() did. The batch is NOT atomic.
+
+    saved:  [(index, row), ...]            records that were saved
+    failed: [(index, exception), ...]      records that were not saved
+    index is the position of the item in the list that was passed in.
+    """
+
+    saved: list = field(default_factory=list)
+    failed: list = field(default_factory=list)
+
+    @property
+    def ok(self):
+        """True only if every item was saved."""
+        return not self.failed
+
+
+# ----- small checks (no database) ------------------------------------
+def _check_choice(table, column, value):
+    """Raise ValueError unless value is one of the allowed choices."""
+    choices = CHOICES[(table, column)]
+    if value not in choices:
+        raise ValueError(
+            f"'{value}' is not a valid {column}. "
+            f"Choose from: {', '.join(sorted(choices))}"
+        )
+
+
+def _normalize_class_date(value):
+    """Return a class date as 'YYYY-MM-DD' text (accepts date or text)."""
+    if isinstance(value, datetime):
+        raise ValueError("class_date must be a date, not a date-time.")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value.strip()).isoformat()
+        except ValueError:
+            pass
+    raise ValueError("class_date must be a valid date (YYYY-MM-DD).")
+
+
+def _normalize_time(value, name):
+    """
+    Return a time of day as 'HH:MM:SS' text. Accepts a time or text.
+    Fractions of a second are dropped, so the same minute is always
+    saved the same way. A timezone is refused.
+    """
+    parsed = None
+    if isinstance(value, time):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = time.fromisoformat(value.strip())
+        except ValueError:
+            parsed = None
+    if parsed is None or parsed.tzinfo is not None:
+        raise ValueError(f"{name} must be a time of day such as 09:00.")
+    return parsed.replace(microsecond=0).isoformat()
+
+
+def _validate_class_fields(status, class_type, start_time, end_time,
+                           timetable_entry_id):
+    """
+    Check the fields of one class record against the same rules the
+    database enforces, and return them cleaned:
+    {"status", "class_type", "start_time", "end_time", "timetable_entry_id"}
+    Times and the entry id are None when not given.
+    """
+    _check_choice("attendance_records", "status", status)
+    _check_choice("attendance_records", "class_type", class_type)
+
+    if (start_time is None) != (end_time is None):
+        raise ValueError(
+            "Give both a start time and an end time, or neither."
+        )
+    start = end = None
+    if start_time is not None:
+        start = _normalize_time(start_time, "start_time")
+        end = _normalize_time(end_time, "end_time")
+        if end <= start:
+            raise ValueError("The end time must be after the start time.")
+
+    if class_type == "extra" and start is None:
+        raise ValueError("An extra class needs a start time and an end time.")
+
+    entry_id = None
+    if timetable_entry_id is not None:
+        entry_id = _check_uuid(timetable_entry_id, "timetable_entry_id")
+        if start is None:
+            raise ValueError(
+                "A class linked to a timetable entry needs a start time "
+                "and an end time."
+            )
+    return {
+        "status": status, "class_type": class_type,
+        "start_time": start, "end_time": end,
+        "timetable_entry_id": entry_id,
+    }
+
+
+def _prepare_attendance_class(subject_id, class_date, status,
+                              class_type="regular", start_time=None,
+                              end_time=None, timetable_entry_id=None):
+    """All the no-database checks for a NEW class record. Returns values."""
+    values = {
+        "subject_id": _check_uuid(subject_id, "subject_id"),
+        "class_date": _normalize_class_date(class_date),
+    }
+    values.update(_validate_class_fields(
+        status, class_type, start_time, end_time, timetable_entry_id))
+    return values
+
+
+# ----- checks that read the database (Row Level Security applies) ----
+def _check_timetable_entry(entry_id, subject_id):
+    """
+    The timetable link is advisory (no foreign key), so check it here:
+    the entry must exist, be the logged-in user's, and belong to the
+    same subject. Another user's entry looks missing (RLS).
+    """
+    request = (
+        _table("timetable_entries").select("id, subject_id")
+        .eq("id", entry_id).limit(1)
+    )
+    rows = _execute(request, "check the timetable entry")
+    if not rows:
+        raise DatabaseError(
+            "That timetable entry does not exist, or it is not yours."
+        )
+    if str(rows[0].get("subject_id")).lower() != subject_id:
+        raise ValueError("That timetable entry belongs to a different subject.")
+
+
+def _check_attendance_references(values):
+    """Subject must be yours; a timetable entry must be yours and match."""
+    _check_subject_is_mine(values["subject_id"])
+    if values.get("timetable_entry_id") is not None:
+        _check_timetable_entry(
+            values["timetable_entry_id"], values["subject_id"])
+
+
+def _attendance_write_error(error):
+    """Give a duplicate-record error a clear message; pass others on."""
+    if error.code == "23505":
+        return DatabaseError(ATTENDANCE_CONFLICT_MESSAGE, "23505")
+    return error
+
+
+# ----- legacy whole-day functions (untimed records only) -------------
 def list_attendance(subject_id=None, date_from=None, date_to=None):
-    """Return attendance records ordered by date."""
+    """
+    Return ALL attendance records ordered by date: untimed legacy
+    records and timed class records alike. Older callers that count
+    one record per subject per day must be updated before timed
+    records are created (Batch 5B).
+    """
     return fetch_all(
         "attendance_records",
         filters=_only_given(subject_id=subject_id),
@@ -921,10 +1127,14 @@ def list_attendance(subject_id=None, date_from=None, date_to=None):
 
 
 def _find_attendance(subject_id, class_date):
-    """Return the existing attendance row for that subject and date."""
+    """
+    Return the UNTIMED attendance row for that subject and exact date,
+    or None. Timed class records are never returned.
+    """
     rows = fetch_all(
         "attendance_records",
-        filters={"subject_id": subject_id, "class_date": class_date},
+        filters={"subject_id": subject_id, "class_date": class_date,
+                 "start_time": None},
         limit=1,
     )
     return rows[0] if rows else None
@@ -932,8 +1142,9 @@ def _find_attendance(subject_id, class_date):
 
 def set_attendance(subject_id, class_date, status):
     """
-    Record attendance for one subject on one date.
-    If a record already exists, its status is changed instead.
+    Record whole-day (untimed) attendance for one subject on one date.
+    If an UNTIMED record already exists, its status is changed instead.
+    A timed class record is never changed or replaced by this function.
     """
     choices = CHOICES[("attendance_records", "status")]
     if status not in choices:
@@ -944,8 +1155,7 @@ def set_attendance(subject_id, class_date, status):
 
     existing = _find_attendance(subject_id, class_date)
     if existing:
-        return update_row("attendance_records", existing["id"],
-                          {"status": status})
+        return _set_untimed_status(existing["id"], status)
     try:
         return insert_row(
             "attendance_records",
@@ -957,14 +1167,324 @@ def set_attendance(subject_id, class_date, status):
             # Another tab saved this date a moment ago, so update it.
             existing = _find_attendance(subject_id, class_date)
             if existing:
-                return update_row("attendance_records", existing["id"],
-                                  {"status": status})
+                return _set_untimed_status(existing["id"], status)
+            # No untimed record: the clash is with a timed class record
+            # (only possible while the old one-per-day rule still exists).
+            raise DatabaseError(
+                "Could not save attendance. A timed class record already "
+                "exists for this subject on this date, and the whole-day "
+                "function never changes timed records. Edit that class "
+                "record instead.", "23505",
+            ) from error
         raise
 
 
+def _set_untimed_status(record_id, status):
+    """Change the status, but only if the record is still untimed."""
+    return update_row("attendance_records", record_id, {"status": status},
+                      only_if_null="start_time")
+
+
 def delete_attendance(record_id):
-    """Delete an attendance record."""
+    """
+    Delete an UNTIMED (whole-day) attendance record. A timed class
+    record is refused: use delete_attendance_class() for those.
+    """
+    record_id = _check_uuid(record_id)
+    existing = fetch_by_id("attendance_records", record_id)
+    if existing is None:
+        raise DatabaseError(
+            "Could not delete attendance records: the record was not "
+            "found or is not yours."
+        )
+    if existing.get("start_time") is not None:
+        raise DatabaseError(
+            "This is a timed class record. delete_attendance() only "
+            "deletes whole-day (untimed) records; use "
+            "delete_attendance_class() for timed ones."
+        )
+    # Guard against the record becoming timed between the read and now.
+    request = (
+        _table("attendance_records")
+        .delete()
+        .eq("id", record_id)
+        .is_("start_time", "null")
+        .select("id")
+    )
+    rows = _execute(request, "delete attendance record")
+    if not rows:
+        raise DatabaseError(
+            "Could not delete attendance record: it was changed, deleted, "
+            "or is not yours."
+        )
+    return True
+
+
+# ----- class-period functions ----------------------------------------
+def add_attendance_class(subject_id, class_date, status,
+                         class_type="regular", start_time=None,
+                         end_time=None, timetable_entry_id=None):
+    """
+    Save ONE class record and return it.
+
+    Times are both given or both empty; an extra class and a record with
+    a timetable_entry_id must have times. A timetable_entry_id is checked
+    now: it must be yours and belong to the same subject.
+    This function does not look for an older whole-day record on the
+    same date; call find_untimed_attendance() first if the screen should
+    warn about that.
+    """
+    values = _prepare_attendance_class(
+        subject_id, class_date, status, class_type,
+        start_time, end_time, timetable_entry_id)
+    _check_attendance_references(values)
+    clean = {k: v for k, v in values.items() if v is not None}
+    try:
+        return insert_row("attendance_records", clean)
+    except DatabaseError as error:
+        raise _attendance_write_error(error) from error
+
+
+def _batch_conflict_key(values):
+    """Identify what a new record would occupy, to spot clashes."""
+    if values["start_time"] is None:
+        return ("untimed", values["subject_id"], values["class_date"])
+    return ("timed", values["subject_id"], values["class_date"],
+            values["start_time"])
+
+
+def add_attendance_classes(items):
+    """
+    Save several class records, one at a time. NOT ATOMIC.
+
+    items: a list of dictionaries with the same fields as
+    add_attendance_class (subject_id, class_date and status are
+    required).
+
+    Step 1, before anything is written: every item is checked, every
+    subject and timetable entry is checked against the database, and
+    items that would clash with each other are found. If anything is
+    wrong, an error (ValueError or DatabaseError) is raised and NOTHING
+    is saved.
+    Step 2: the items are saved in order, each in its own request. If one
+    fails (for example a duplicate), the others are still tried. The
+    records that were saved STAY saved: there is no rollback.
+
+    Returns an AttendanceBatchResult. The caller must check .ok and show
+    .failed to the user; a failed item is never hidden.
+    """
+    if not isinstance(items, (list, tuple)) or not items:
+        raise ValueError("Give at least one attendance record to save.")
+
+    prepared = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Item {index + 1} must be a dictionary.")
+        unknown = [name for name in item if name not in ATTENDANCE_ITEM_FIELDS]
+        if unknown:
+            raise ValueError(
+                f"Item {index + 1} has fields that are not allowed: "
+                f"{', '.join(unknown)}"
+            )
+        for name in ("subject_id", "class_date", "status"):
+            if name not in item:
+                raise ValueError(f"Item {index + 1} is missing {name}.")
+        try:
+            prepared.append(_prepare_attendance_class(**item))
+        except ValueError as error:
+            raise ValueError(f"Item {index + 1}: {error}") from None
+
+    # Clashes inside the batch are found now, before any write.
+    seen_keys, seen_entries = {}, {}
+    for index, values in enumerate(prepared):
+        key = _batch_conflict_key(values)
+        if key in seen_keys:
+            raise ValueError(
+                f"Items {seen_keys[key] + 1} and {index + 1} would create "
+                "the same record."
+            )
+        seen_keys[key] = index
+        entry = values["timetable_entry_id"]
+        if entry is not None:
+            entry_key = (entry, values["class_date"])
+            if entry_key in seen_entries:
+                raise ValueError(
+                    f"Items {seen_entries[entry_key] + 1} and {index + 1} "
+                    "use the same timetable entry on the same date."
+                )
+            seen_entries[entry_key] = index
+
+    # Database checks for every item, still before any write.
+    checked_subjects, checked_entries = set(), set()
+    for index, values in enumerate(prepared):
+        try:
+            if values["subject_id"] not in checked_subjects:
+                _check_subject_is_mine(values["subject_id"])
+                checked_subjects.add(values["subject_id"])
+            entry = values["timetable_entry_id"]
+            pair = (entry, values["subject_id"])
+            if entry is not None and pair not in checked_entries:
+                _check_timetable_entry(entry, values["subject_id"])
+                checked_entries.add(pair)
+        except ValueError as error:
+            raise ValueError(f"Item {index + 1}: {error}") from None
+        except DatabaseError as error:
+            raise DatabaseError(
+                f"Item {index + 1}: {error}", error.code) from error
+
+    result = AttendanceBatchResult()
+    for index, values in enumerate(prepared):
+        clean = {k: v for k, v in values.items() if v is not None}
+        try:
+            row = insert_row("attendance_records", clean)
+        except DatabaseError as error:
+            result.failed.append((index, _attendance_write_error(error)))
+        except Exception as error:  # e.g. the login expired part-way
+            # Recorded, not hidden, so the rows already saved are not lost.
+            result.failed.append((index, error))
+        else:
+            result.saved.append((index, row))
+    return result
+
+
+def list_attendance_classes(subject_id=None, date_from=None, date_to=None,
+                            class_type=None, status=None, timed=None):
+    """
+    Return attendance records ordered by date, then start time.
+
+    timed: None = all records, True = only records with times,
+           False = only untimed (legacy whole-day) records.
+    """
+    filters = _only_given(subject_id=subject_id, class_type=class_type,
+                          status=status)
+    if class_type is not None:
+        _check_choice("attendance_records", "class_type", class_type)
+    if status is not None:
+        _check_choice("attendance_records", "status", status)
+    if timed is False:
+        filters["start_time"] = None  # "is empty"
+    gte, lte = {}, {}
+    if date_from is not None:
+        gte = {"class_date": _normalize_class_date(date_from)}
+    if date_to is not None:
+        lte = {"class_date": _normalize_class_date(date_to)}
+    rows = fetch_all(
+        "attendance_records", filters=filters, gte=gte, lte=lte,
+        order_by=["class_date", "start_time"],
+    )
+    if timed is True:
+        rows = [row for row in rows if row.get("start_time") is not None]
+    return rows
+
+
+def get_attendance_class(record_id):
+    """Return one attendance record by id, or None."""
+    return fetch_by_id("attendance_records", record_id)
+
+
+def find_untimed_attendance(subject_id, class_date):
+    """
+    Return the older whole-day (untimed) record for that subject on that
+    exact date, or None. Use it before adding class periods, so the
+    screen can warn about the whole-day record and ask for confirmation.
+    """
+    subject_id = _check_uuid(subject_id, "subject_id")
+    return _find_attendance(subject_id, _normalize_class_date(class_date))
+
+
+def find_attendance_for_timetable_entry(timetable_entry_id, class_date):
+    """
+    Return the record linked to that timetable entry on that exact date,
+    or None. At most one can exist (a unique index in migration 003).
+    More than one is a data problem and raises DatabaseError, so a
+    record is never chosen at random.
+    """
+    entry_id = _check_uuid(timetable_entry_id, "timetable_entry_id")
+    rows = fetch_all(
+        "attendance_records",
+        filters={"timetable_entry_id": entry_id,
+                 "class_date": _normalize_class_date(class_date)},
+        limit=2,
+    )
+    if len(rows) > 1:
+        raise DatabaseError(
+            "More than one attendance record is linked to this timetable "
+            "entry on this date. Please remove the extra one."
+        )
+    return rows[0] if rows else None
+
+
+def edit_attendance_class(record_id, status, class_type, start_time,
+                          end_time, timetable_entry_id=None):
+    """
+    Change one record's status, class type, times and timetable link.
+    The values REPLACE the old ones: pass start_time=None, end_time=None
+    and timetable_entry_id=None to clear them. The subject and the date
+    cannot be changed (delete the record and add a new one instead).
+
+    The new combination is checked with the same rules as a new record,
+    and a timetable_entry_id must be yours and match the record's subject.
+    """
+    record_id = _check_uuid(record_id, "record_id")
+    fields = _validate_class_fields(
+        status, class_type, start_time, end_time, timetable_entry_id)
+    existing = fetch_by_id("attendance_records", record_id)
+    if existing is None:
+        raise DatabaseError(
+            "Could not edit attendance: the record was not found or is "
+            "not yours."
+        )
+    if fields["timetable_entry_id"] is not None:
+        _check_timetable_entry(
+            fields["timetable_entry_id"],
+            _check_uuid(existing["subject_id"], "subject_id"))
+    try:
+        return update_row("attendance_records", record_id, fields)
+    except DatabaseError as error:
+        raise _attendance_write_error(error) from error
+
+
+def set_attendance_class_status(record_id, status):
+    """Change only the status (present, absent or cancelled) of a record."""
+    _check_choice("attendance_records", "status", status)
+    return update_row("attendance_records",
+                      _check_uuid(record_id, "record_id"),
+                      {"status": status})
+
+
+def delete_attendance_class(record_id):
+    """Delete one attendance record (timed or untimed) by its id."""
     return delete_row("attendance_records", record_id)
+
+
+def describe_attendance_record(record):
+    """
+    Return the labels to show for a record:
+    {"class_label": ..., "time_label": ...}
+
+      extra                              "Extra"
+      regular with a timetable link      "Regular – scheduled"
+      regular with times, no link        "Regular – unscheduled"
+      no times (older record)            "Regular", "Time not recorded"
+
+    A record without times is never called unscheduled, and no times
+    are ever made up.
+    """
+    start, end = record.get("start_time"), record.get("end_time")
+    has_times = start is not None and end is not None
+    time_label = (
+        f"{str(start)[:5]}–{str(end)[:5]}" if has_times
+        else "Time not recorded"
+    )
+    if record.get("class_type") == "extra":
+        class_label = "Extra"
+    elif has_times and record.get("timetable_entry_id"):
+        class_label = "Regular – scheduled"
+    elif has_times:
+        class_label = "Regular – unscheduled"
+    else:
+        class_label = "Regular"
+    return {"class_label": class_label, "time_label": time_label}
 
 
 # ---------------------------------------------------------------------
