@@ -1,10 +1,7 @@
--- =====================================================================
--- StudySense: CURRENT FULL SCHEMA (reference snapshot)
---
--- This file equals migration 001 + migration 002, applied in order.
--- Use it to read the whole database in one place, or to set up a
--- brand-new EMPTY Supabase project.
--- Do NOT run it on a database where the migrations were already run.
+-- REFERENCE SNAPSHOT ONLY — DO NOT EXECUTE.
+-- This file represents the combined database structure after migrations 001 and 002.
+-- For database setup, use the numbered migration files in database/migrations/.
+-- Keep this snapshot updated whenever a new migration is added.the migrations were already run.
 --
 -- Rule: whenever a new migration is added, this file is updated
 -- to include it.
