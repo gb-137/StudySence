@@ -26,6 +26,7 @@ DEFAULT_TIMEZONE = "Asia/Kolkata"
 
 # Supabase returns at most 1000 rows per request, so we fetch in pages.
 PAGE_SIZE = 1000
+MAX_SESSION_SECONDS = 12 * 60 * 60
 
 
 class DatabaseError(Exception):
@@ -263,10 +264,15 @@ def _check_duration(duration_seconds):
 
 
 def _check_aware_datetime(value, name):
-    """Session times must be datetimes that include a timezone."""
-    if not isinstance(value, datetime) or value.tzinfo is None:
-        raise ValueError(f"{name} must be a date-time that includes a timezone.")
-
+    """Session times must be datetimes with a valid timezone."""
+    if (
+        not isinstance(value, datetime)
+        or value.tzinfo is None
+        or value.utcoffset() is None
+    ):
+        raise ValueError(
+            f"{name} must be a date-time that includes a valid timezone."
+        )
 
 # ---------------------------------------------------------------------
 # Generic building blocks (used by the table-specific functions below)
@@ -719,14 +725,160 @@ def list_sessions(subject_id=None, started_from=None, started_to=None,
 
 
 def update_session(session_id, values):
-    """Edit a session (for example its notes)."""
+    """Generic session update retained for backward compatibility."""
     return update_row("study_sessions", session_id, values)
 
 
-def delete_session(session_id):
-    """Delete a session."""
-    return delete_row("study_sessions", session_id)
+def edit_session(session_id, subject_id, started_at, ended_at, notes=None):
+    """
+    Safely edit a completed study session.
 
+    Duration is calculated from the timestamps, never supplied separately.
+    Running sessions cannot be edited.
+    """
+    session_id = _check_uuid(session_id, "session_id")
+    subject_id = _check_uuid(subject_id, "subject_id")
+
+    _check_aware_datetime(started_at, "started_at")
+    _check_aware_datetime(ended_at, "ended_at")
+
+    start_utc = started_at.astimezone(timezone.utc)
+    end_utc = ended_at.astimezone(timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+
+    if end_utc <= start_utc:
+        raise ValueError("The end time must be after the start time.")
+
+    if end_utc > now_utc or start_utc > now_utc:
+        raise ValueError("Session times cannot be in the future.")
+
+    duration_seconds = int((end_utc - start_utc).total_seconds())
+
+    if duration_seconds > MAX_SESSION_SECONDS:
+        raise ValueError("A study session cannot exceed 12 hours.")
+
+    if notes is not None:
+        if not isinstance(notes, str):
+            raise ValueError("Notes must be text.")
+        if len(notes) > 500:
+            raise ValueError("Notes cannot exceed 500 characters.")
+
+    # Check that the session exists, belongs to this user, and is finished.
+    existing = fetch_by_id("study_sessions", session_id)
+
+    if existing is None:
+        raise DatabaseError(
+            "Could not edit session: the record was not found or is not yours."
+        )
+
+    if (
+        existing.get("ended_at") is None
+        or existing.get("duration_seconds") is None
+    ):
+        raise DatabaseError(
+            "A running timer cannot be edited. Stop it first."
+        )
+
+    # Confirm the replacement subject belongs to the logged-in user.
+    _check_subject_is_mine(subject_id)
+
+    values = {
+        "subject_id": subject_id,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "duration_seconds": duration_seconds,
+        "notes": notes,
+    }
+    clean = _prepare_values("study_sessions", values)
+
+    # The old values are included in the filters. If another operation
+    # changes or stops the session meanwhile, this update will not proceed.
+    request = (
+      _table("study_sessions")
+      .update(clean)
+      .eq("id", session_id)
+      .eq("ended_at", existing["ended_at"])
+      .eq("duration_seconds", existing["duration_seconds"])
+      .select("*")
+    )
+
+    rows = _execute(request, "edit study session")
+
+    if not rows:
+        raise DatabaseError(
+            "Could not edit session: it was changed, deleted, or is not yours."
+        )
+
+    return rows[0]
+
+
+def delete_session(session_id):
+    """
+    Delete a completed session only.
+
+    A running timer cannot be deleted through this function.
+    """
+    session_id = _check_uuid(session_id, "session_id")
+    existing = fetch_by_id("study_sessions", session_id)
+
+    if existing is None:
+        raise DatabaseError(
+            "Could not delete session: the record was not found or is not yours."
+        )
+
+    if (
+        existing.get("ended_at") is None
+        or existing.get("duration_seconds") is None
+    ):
+        raise DatabaseError(
+            "A running timer cannot be deleted from session history."
+        )
+
+    # Guard against the session changing between the read and deletion.
+    request = (
+        _table("study_sessions")
+        .delete()
+        .eq("id", session_id)
+        .eq("ended_at", existing["ended_at"])
+        .eq("duration_seconds", existing["duration_seconds"])
+        .select("id")
+    )
+
+    rows = _execute(request, "delete study session")
+
+    if not rows:
+        raise DatabaseError(
+            "Could not delete session: it was changed, deleted, or is not yours."
+        )
+
+    return True
+    
+    
+def discard_running_session(session_id):
+    """
+    Discard a running timer without saving it as a completed session.
+    Only deletes the specified session if it is still running.
+    """
+    session_id = _check_uuid(session_id, "session_id")
+
+    request = (
+       _table("study_sessions")
+       .delete()
+       .eq("id", session_id)
+       .is_("ended_at", "null")
+       .is_("duration_seconds", "null")
+       .select("id")
+    )
+
+    rows = _execute(request, "discard running timer")
+
+    if not rows:
+        raise DatabaseError(
+            "Could not discard timer: it was already stopped, "
+            "deleted, or is not yours."
+        )
+
+    return True
 
 # ---------------------------------------------------------------------
 # study_plans
