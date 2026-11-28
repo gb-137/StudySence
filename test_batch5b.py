@@ -338,22 +338,21 @@ class Pages(c.AnalyticsCase):
 
     
     def test_dashboard_counts_each_class_on_its_own(self):
-    self.attendance_world()
-    cards = self.run_dashboard()
+        self.attendance_world()
+        cards = self.run_dashboard()
 
-    # Listed: e1 present, Maths 12:00 absent, e3 unmarked,
-    # Physics extra present. One class is cancelled.
-    self.assertEqual(cards["Classes today"][1], "4")
-    self.assertEqual(
-        cards["Classes today"][2],
-        "Attendance marked for 1 of 2 subjects · 1 cancelled",
-    )
+        # Listed: e1 present, Maths 12:00 absent, e3 unmarked,
+        # Physics extra present. One class is cancelled.
+        self.assertEqual(cards["Classes today"][1], "4")
+        self.assertEqual(
+            cards["Classes today"][2],
+            "Attendance marked for 1 of 2 subjects · 1 cancelled",
+        )
 
-    # Maths: 1 present + 1 absent; Physics: 1 present;
-    # Old: 1 absent (archived history).
-    self.assertEqual(cards["Attendance"][1], "50.0%")
-    self.assertEqual(cards["Attendance"][2], "1 subject below target")
-
+        # Maths: 1 present + 1 absent; Physics: 1 present;
+        # Old: 1 absent (archived history).
+        self.assertEqual(cards["Attendance"][1], "50.0%")
+        self.assertEqual(cards["Attendance"][2], "1 subject below target")
     def test_class_list_labels_extra_and_unscheduled_classes(self):
         self.attendance_world()
         self.run_dashboard()
