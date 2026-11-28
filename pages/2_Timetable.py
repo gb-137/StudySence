@@ -37,6 +37,10 @@ TYPE_LABELS = {"class": "Class", "lab": "Lab", "tutorial": "Tutorial"}
 
 DEFAULT_START = time(9, 0)
 DEFAULT_END = time(10, 0)
+# Show 12-hour times with an AM/PM indicator (Streamlit 1.61 or newer).
+# This is display only: the widget still returns a datetime.time in
+# 24-hour form, and that is what check_entry() and the database receive.
+TIME_FORMAT = "12h"
 MAX_ROOM_LENGTH = 50
 HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -217,11 +221,11 @@ def render_add_form(active_ids, names, expanded):
             )
             start = st.time_input(
                 "Start time *", value=DEFAULT_START, step=timedelta(minutes=5),
-                key="tt_add_start_" + nonce,
+                format=TIME_FORMAT, key="tt_add_start_" + nonce,
             )
             end = st.time_input(
                 "End time *", value=DEFAULT_END, step=timedelta(minutes=5),
-                key="tt_add_end_" + nonce,
+                format=TIME_FORMAT, key="tt_add_end_" + nonce,
             )
             room = st.text_input(
                 "Room (optional)", placeholder="e.g. Room 204",
@@ -329,11 +333,11 @@ def render_edit_form(entry, names, active_ids):
         )
         start = st.time_input(
             "Start time *", value=start_now, step=timedelta(minutes=5),
-            key="tt_edit_start_" + eid,
+            format=TIME_FORMAT, key="tt_edit_start_" + eid,
         )
         end = st.time_input(
             "End time *", value=end_now, step=timedelta(minutes=5),
-            key="tt_edit_end_" + eid,
+            format=TIME_FORMAT, key="tt_edit_end_" + eid,
         )
         room = st.text_input(
             "Room (optional)", value=entry.get("room") or "",
