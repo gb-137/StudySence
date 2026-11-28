@@ -1,48 +1,53 @@
-# StudySense database migrations
 
-A migration is a numbered SQL file that makes one change to the
-database. Files are run in number order, each one only once.
+# Database Migrations
 
-## How to run a migration (Supabase website, works on Android)
+This folder contains the numbered SQL migration files used to create and update the StudySense database.
 
-1. Open your project in Supabase, then SQL Editor, then New query.
-2. Paste the whole migration file and tap Run.
-3. If it succeeds, record it in the log below and commit the change.
-4. If it fails, nothing is changed (each file is wrapped in
-   begin/commit). Fix the cause, then run it again.
+Migrations must be executed in numerical order.
 
-Never run a migration twice, and never edit one that has already
-been run. Add a new migration instead.
+## Migration Execution Log
 
-## Migration log
+| Migration | Description | Executed |
+|---|---|---|
+| `001_core_tables.sql` | Creates the core database tables and relationships | Yes (date not recorded) |
+| `002_rls_policies.sql` | Creates Row Level Security policies | Yes (date not recorded) |
 
-| No. | File | What it does | Run in Supabase? |
-|-----|------|--------------|------------------|
-| 001 | 001_core_tables.sql | Creates the 7 tables, constraints, indexes, turns RLS on | No |
-| 002 | 002_rls_policies.sql | Grants, ownership policies, user_id lock trigger | No |
-| 003 | (Release 2) | Index for ICS re-imports | Not written yet |
+Both migrations have already been executed successfully in the StudySense Supabase project.
 
-Change "No" to "Yes (date)" after running each one.
+Do not execute them again on the existing project.
 
-## Rules for every new migration
+## Migration Rules
 
-1. Name it with the next number, for example 003_short_name.sql.
-2. Wrap it in begin; and commit;.
-3. Every new table must have:
-   - a user_id column: uuid not null default auth.uid(),
-     referencing auth.users (id) on delete cascade
-   - row level security enabled
-   - revoke all from anon and authenticated, then grant only
-     select, insert, update, delete to authenticated
-   - four policies (select, insert, update, delete) using
-     user_id = (select auth.uid())
-   - the prevent_user_id_change trigger on update
-4. A new table that points to subjects must use the composite
-   foreign key (user_id, subject_id) referencing subjects (user_id, id).
-5. Add the change to database/schema.sql and update its
-   "Included migrations" line.
-6. Never put the service_role key in any file.
+1. Always execute migrations in numerical order.
+2. Execute each migration only once per database.
+3. Never edit a migration file after it has been executed.
+4. For database structure or policy changes, create a new numbered migration.
+5. Update this README whenever a migration is added or executed.
+6. Keep `database/schema.sql` updated as a reference snapshot of the combined database structure.
 
-## Order matters
+## Adding a New Migration
 
-001 must be run before 002. 002 refers to tables created by 001.
+For a future database change:
+
+1. Create a new SQL file using the next available number.
+2. Give it a descriptive name.
+
+For example:
+
+`003_add_new_feature.sql`
+
+3. Write the required SQL statements.
+4. Review the SQL before execution.
+5. Execute it in the Supabase SQL Editor.
+6. Update the execution log in this README.
+7. Update `database/schema.sql` to reflect the new combined database structure.
+
+## Important: schema.sql
+
+`database/schema.sql` is a reference snapshot only.
+
+**DO NOT EXECUTE IT.**
+
+It represents the combined database structure after the numbered migrations. It is maintained for reference and review.
+
+For database setup, always use the numbered migration files in this folder.
