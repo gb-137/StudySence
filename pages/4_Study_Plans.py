@@ -46,6 +46,10 @@ PERIOD_OPTIONS = [
 
 DEFAULT_START = time(18, 0)
 DEFAULT_END = time(19, 0)
+# Show 12-hour times with an AM/PM indicator (Streamlit 1.61 or newer).
+# Display only: the widget still returns a datetime.time in 24-hour form,
+# which is what check_plan() and the database receive.
+TIME_FORMAT = "12h"
 MAX_TITLE_LENGTH = 100
 MIN_DATE = date(2000, 1, 1)
 MAX_DATE = date(2100, 12, 31)
@@ -335,11 +339,11 @@ def render_add_form(active_ids, names, today, expanded):
             )
             start = st.time_input(
                 "Start time *", value=DEFAULT_START, step=timedelta(minutes=5),
-                key="sp_add_start_" + nonce,
+                format=TIME_FORMAT, key="sp_add_start_" + nonce,
             )
             end = st.time_input(
                 "End time *", value=DEFAULT_END, step=timedelta(minutes=5),
-                key="sp_add_end_" + nonce,
+                format=TIME_FORMAT, key="sp_add_end_" + nonce,
             )
             submitted = st.form_submit_button("Add plan", type="primary")
 
@@ -443,11 +447,11 @@ def render_edit_form(plan, names, active_ids, today):
         )
         start = st.time_input(
             "Start time *", value=start_now, step=timedelta(minutes=5),
-            key="sp_edit_start_" + pid,
+            format=TIME_FORMAT, key="sp_edit_start_" + pid,
         )
         end = st.time_input(
             "End time *", value=end_now, step=timedelta(minutes=5),
-            key="sp_edit_end_" + pid,
+            format=TIME_FORMAT, key="sp_edit_end_" + pid,
         )
         status = st.selectbox(
             "Status *",
