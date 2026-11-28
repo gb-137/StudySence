@@ -1100,7 +1100,7 @@ class Labels(Base):
 # =====================================================================
 # 10. Existing behaviour that must keep working
 # ======================================================================
-  class Compatibility(Base):
+class Compatibility(Base):
     def test_subject_dependency_counts_include_timed_records(self):
         self.timed(start="09:00", end="10:00")
         self.timed(start="10:00", end="11:00")
