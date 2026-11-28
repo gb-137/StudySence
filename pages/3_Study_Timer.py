@@ -5,7 +5,7 @@ Study timer page:
   - start and stop a timer (only one can run at a time)
   - add a finished study session by hand
   - show today's and this week's study time
-  - show recent session history
+  - show session history (latest 20, with a button to show more)
 
 Database access goes only through the existing functions in
 database/queries.py:
@@ -39,11 +39,13 @@ from utils import auth, helpers, ui
 FLASH_KEY = "st_flash"               # (kind, message) shown once after an action
 START_NONCE_KEY = "st_start_nonce"   # changes after each start, to empty the form
 MANUAL_NONCE_KEY = "st_manual_nonce" # changes after each manual add
+HISTORY_LIMIT_KEY = "st_history_limit" # how many past sessions are shown
 
 HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 MAX_NOTES_LENGTH = 500
 MAX_MANUAL_SECONDS = 12 * 60 * 60    # a manual session may be 12 hours at most
-HISTORY_LIMIT = 20
+HISTORY_START = 20                   # sessions shown at first
+HISTORY_STEP = 20                    # extra sessions per 'Show more' tap
 DEFAULT_START = time(9, 0)
 DEFAULT_END = time(10, 0)
 
@@ -432,17 +434,31 @@ def render_history_item(row, names, colors, tz_name):
     )
 
 
+def history_limit():
+    """How many finished sessions to show now (never below the start size)."""
+    value = st.session_state.get(HISTORY_LIMIT_KEY, HISTORY_START)
+    if not isinstance(value, int) or isinstance(value, bool):
+        return HISTORY_START
+    return max(value, HISTORY_START)
+
+
 def render_history(names, colors, tz_name):
-    """The most recent finished sessions, newest first."""
+    """Finished sessions, newest first. 'Show more' reveals older ones."""
     ui.section_title("Recent sessions")
 
-    # One extra row, because a running session (not finished) may be first.
-    ok, rows = attempt(queries.list_sessions, limit=HISTORY_LIMIT + 1)
+    limit = history_limit()
+
+    # Two extra rows: a running session (not finished, at most one) may
+    # be among them, and one more finished row tells us older sessions
+    # exist, so the 'Show more' button is only offered when needed.
+    ok, rows = attempt(queries.list_sessions, limit=limit + 2)
     if not ok:
         st.error(rows)
         return
 
-    finished = [row for row in rows if row.get("ended_at")][:HISTORY_LIMIT]
+    all_finished = [row for row in rows if row.get("ended_at")]
+    finished = all_finished[:limit]
+    has_more = len(all_finished) > limit
     if not finished:
         ui.empty_state(
             "No finished sessions yet. Start the timer or add a past "
@@ -455,6 +471,20 @@ def render_history(names, colors, tz_name):
         render_history_item(row, names, colors, tz_name)
 
     st.caption("Showing your latest " + str(len(finished)) + " sessions.")
+
+    more_col, less_col = st.columns(2)
+    with more_col:
+        if has_more and st.button(
+            "Show " + str(HISTORY_STEP) + " more", key="st_history_more"
+        ):
+            st.session_state[HISTORY_LIMIT_KEY] = limit + HISTORY_STEP
+            st.rerun()
+    with less_col:
+        if limit > HISTORY_START and st.button(
+            "Show fewer", key="st_history_fewer"
+        ):
+            st.session_state.pop(HISTORY_LIMIT_KEY, None)
+            st.rerun() 
 
 
 # ---------------------------------------------------------------------------
