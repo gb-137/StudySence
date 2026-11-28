@@ -36,6 +36,19 @@ class DatabaseError(Exception):
         self.code = code
 
 
+class SubjectInUseError(DatabaseError):
+    """
+    A subject cannot be deleted because other records still use it.
+    .counts is {table_name: number_of_records} for the records found.
+    It is a DatabaseError, so pages that already catch DatabaseError
+    keep working and show its message.
+    """
+
+    def __init__(self, counts):
+        self.counts = dict(counts)
+        super().__init__(_in_use_message(self.counts), "23503")
+
+
 # ---------------------------------------------------------------------
 # What the app may write. This list matches migration 001 exactly.
 # id, user_id and created_at are NOT here: the database sets them.
@@ -477,13 +490,124 @@ def archive_subject(subject_id):
 
 
 def unarchive_subject(subject_id):
-    """Bring an archived subject back."""
-    return update_row("subjects", subject_id, {"is_archived": False})
+    """
+    Bring an archived subject back.
+    Active subjects must have different names, so this is refused if an
+    active subject already uses the same name (case does not matter).
+    """
+    try:
+        return update_row("subjects", subject_id, {"is_archived": False})
+    except DatabaseError as error:
+        if error.code == "23505":
+            raise DatabaseError(
+                "Could not restore this subject. An active subject with "
+                "the same name already exists. Rename one of them first.",
+                "23505",
+            ) from error
+        raise
+
+
+# Everything that points at a subject: (table, singular, plural).
+# All five use the composite foreign key (user_id, subject_id) with
+# ON DELETE NO ACTION, so even ONE row in any of them blocks deleting
+# the subject. Keep this list in step with the schema.
+SUBJECT_DEPENDENTS = (
+    ("timetable_entries", "timetable entry", "timetable entries"),
+    ("study_sessions", "study session", "study sessions"),
+    ("study_plans", "study plan", "study plans"),
+    ("attendance_records", "attendance record", "attendance records"),
+    ("assignments", "assignment", "assignments"),
+)
+
+
+def describe_dependents(counts):
+    """
+    Turn {table: number} into readable pieces, such as
+    ['12 study sessions', '1 study plan']. Tables with 0 are left out.
+    """
+    parts = []
+    for table, singular, plural in SUBJECT_DEPENDENTS:
+        number = counts.get(table, 0)
+        if number:
+            parts.append(str(number) + " " + (singular if number == 1 else plural))
+    return parts
+
+
+def _in_use_message(counts):
+    """The message shown when a subject cannot be deleted."""
+    parts = describe_dependents(counts)
+    if not parts:
+        return (
+            "This subject is still used by other records, so it cannot be "
+            "deleted. Archive it instead to keep its history."
+        )
+    return (
+        "Could not delete this subject. It is still used by: "
+        + ", ".join(parts)
+        + ". Archive it instead to keep its history."
+    )
+
+
+def count_subject_dependents(subject_id):
+    """
+    Count the records that use one subject, per table, for example
+    {"timetable_entries": 0, "study_sessions": 12, ...} (all five tables
+    are always present).
+
+    Uses the logged-in client, so Row Level Security applies: you only
+    ever count your own rows. A subject that is not yours looks missing
+    and raises DatabaseError, so nothing about another user is shown.
+    A count the database does not return raises DatabaseError, and is
+    never treated as zero.
+    """
+    subject_id = _check_uuid(subject_id, "subject_id")
+    _check_subject_is_mine(subject_id)
+
+    counts = {}
+    for table, _singular, _plural in SUBJECT_DEPENDENTS:
+        request = (
+            _table(table)
+            .select("id", count="exact")
+            .eq("subject_id", subject_id)
+            .limit(1)
+        )
+        try:
+            response = request.execute()
+        except Exception as error:
+            message, code = _friendly_error(error)
+            raise DatabaseError(
+                f"Could not count {_label(table)}. {message}", code
+            ) from error
+        number = getattr(response, "count", None)
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise DatabaseError(
+                f"Could not count {_label(table)}: "
+                "the database did not return a number."
+            )
+        counts[table] = number
+    return counts
 
 
 def delete_subject(subject_id):
-    """Delete a subject. The database refuses if it still has history."""
-    return delete_row("subjects", subject_id)
+    """
+    Delete a subject that nothing uses.
+
+    If any timetable entries, study sessions, study plans, attendance
+    records or assignments still use it, raises SubjectInUseError (which
+    lists them) and deletes nothing. Dependent records are never deleted.
+    The database foreign keys remain the final safety net.
+    """
+    subject_id = _check_uuid(subject_id, "subject_id")
+    counts = count_subject_dependents(subject_id)
+    if any(counts.values()):
+        raise SubjectInUseError(counts)
+    try:
+        return delete_row("subjects", subject_id)
+    except DatabaseError as error:
+        if error.code != "23503":
+            raise  # an unrelated problem: keep its own message
+        # A record was added after the check above. Say exactly what.
+        raise SubjectInUseError(count_subject_dependents(subject_id)) from error
 
 
 # ---------------------------------------------------------------------
