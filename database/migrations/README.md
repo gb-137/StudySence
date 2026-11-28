@@ -100,10 +100,10 @@ Attendance 2.0 batch order
 The staged order is 5A, then 5B, then 5C, then 5D. Do not reorder it.
 
 Batch
-5A
 Work
-Migration 003, database/queries.py, tests
 Status
+5A
+Migration 003, database/queries.py, tests
 Implemented and committed. Migration 003 executed on 28 November 2026.
 5B
 Dashboard and analytics compatibility
