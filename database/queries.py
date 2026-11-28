@@ -565,4 +565,160 @@ def add_manual_session(subject_id, started_at, ended_at,
     """Save a finished session that was typed in by hand."""
     _check_aware_datetime(started_at, "started_at")
     _check_aware_datetime(ended_at, "ended_at")
-    if ended_
+    if ended_at < started_at:
+        raise ValueError("ended_at cannot be earlier than started_at.")
+    _check_duration(duration_seconds)
+    values = {
+        "subject_id": subject_id,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "duration_seconds": duration_seconds,
+        "source": "manual",
+    }
+    if notes:
+        values["notes"] = notes
+    return insert_row("study_sessions", values)
+
+
+def list_sessions(subject_id=None, started_from=None, started_to=None,
+                  limit=None):
+    """Return sessions, newest first, optionally filtered."""
+    return fetch_all(
+        "study_sessions",
+        filters=_only_given(subject_id=subject_id),
+        gte=_only_given(started_at=started_from),
+        lte=_only_given(started_at=started_to),
+        order_by="started_at",
+        descending=True,
+        limit=limit,
+    )
+
+
+def update_session(session_id, values):
+    """Edit a session (for example its notes)."""
+    return update_row("study_sessions", session_id, values)
+
+
+def delete_session(session_id):
+    """Delete a session."""
+    return delete_row("study_sessions", session_id)
+
+
+# ---------------------------------------------------------------------
+# study_plans
+# ---------------------------------------------------------------------
+def list_plans(subject_id=None, date_from=None, date_to=None, status=None):
+    """Return study plans ordered by date, then start time."""
+    return fetch_all(
+        "study_plans",
+        filters=_only_given(subject_id=subject_id, status=status),
+        gte=_only_given(planned_date=date_from),
+        lte=_only_given(planned_date=date_to),
+        order_by=["planned_date", "start_time"],
+    )
+
+
+def add_plan(values):
+    """Add a study plan."""
+    return insert_row("study_plans", values)
+
+
+def update_plan(plan_id, values):
+    """Change a study plan (for example mark it done)."""
+    return update_row("study_plans", plan_id, values)
+
+
+def delete_plan(plan_id):
+    """Delete a study plan."""
+    return delete_row("study_plans", plan_id)
+
+
+# ---------------------------------------------------------------------
+# attendance_records (one record per subject per date)
+# ---------------------------------------------------------------------
+def list_attendance(subject_id=None, date_from=None, date_to=None):
+    """Return attendance records ordered by date."""
+    return fetch_all(
+        "attendance_records",
+        filters=_only_given(subject_id=subject_id),
+        gte=_only_given(class_date=date_from),
+        lte=_only_given(class_date=date_to),
+        order_by="class_date",
+    )
+
+
+def _find_attendance(subject_id, class_date):
+    """Return the existing attendance row for that subject and date."""
+    rows = fetch_all(
+        "attendance_records",
+        filters={"subject_id": subject_id, "class_date": class_date},
+        limit=1,
+    )
+    return rows[0] if rows else None
+
+
+def set_attendance(subject_id, class_date, status):
+    """
+    Record attendance for one subject on one date.
+    If a record already exists, its status is changed instead.
+    """
+    choices = CHOICES[("attendance_records", "status")]
+    if status not in choices:
+        raise ValueError(
+            f"'{status}' is not a valid status. "
+            f"Choose from: {', '.join(sorted(choices))}"
+        )
+
+    existing = _find_attendance(subject_id, class_date)
+    if existing:
+        return update_row("attendance_records", existing["id"],
+                          {"status": status})
+    try:
+        return insert_row(
+            "attendance_records",
+            {"subject_id": subject_id, "class_date": class_date,
+             "status": status},
+        )
+    except DatabaseError as error:
+        if error.code == "23505":
+            # Another tab saved this date a moment ago, so update it.
+            existing = _find_attendance(subject_id, class_date)
+            if existing:
+                return update_row("attendance_records", existing["id"],
+                                  {"status": status})
+        raise
+
+
+def delete_attendance(record_id):
+    """Delete an attendance record."""
+    return delete_row("attendance_records", record_id)
+
+
+# ---------------------------------------------------------------------
+# assignments
+# ---------------------------------------------------------------------
+def list_assignments(subject_id=None, status=None):
+    """Return assignments ordered by due date."""
+    return fetch_all(
+        "assignments",
+        filters=_only_given(subject_id=subject_id, status=status),
+        order_by="due_date",
+    )
+
+
+def add_assignment(values):
+    """Add an assignment."""
+    return insert_row("assignments", values)
+
+
+def update_assignment(assignment_id, values):
+    """Change an assignment (status, marks and so on)."""
+    return update_row("assignments", assignment_id, values)
+
+
+def delete_assignment(assignment_id):
+    """Delete an assignment."""
+    return delete_row("assignments", assignment_id)
+
+
+# END OF FILE: database/queries.py
