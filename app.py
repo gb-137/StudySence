@@ -232,7 +232,8 @@ STATUS_BADGES = {
 
 
 def render_class_list(classes):
-    """Today's classes in time order (cancelled ones are marked)."""
+    """Today's classes in time order (cancelled ones are marked; extra and
+    moved classes are included and labelled)."""
     ui.section_title("Today's classes")
     if not classes:
         ui.empty_state("No classes today.", icon="🎉")
@@ -243,6 +244,11 @@ def render_class_list(classes):
         else:
             when = "Time not set"
         lines = [when]
+        if item.get("additional") and item.get("record") is not None:
+            # An extra, moved or unscheduled class: say which kind it is.
+            lines.append(
+                queries.describe_attendance_record(item["record"])["class_label"]
+            )
         if item["room"]:
             lines.append("Room: " + str(item["room"]))
         if item["status"] in STATUS_BADGES:
@@ -353,9 +359,11 @@ def show_dashboard():
     classes = None
     class_info = None
     if entries is not None and info is not None:
-        marks = analytics.attendance_on(records or [], today)
+        # Attendance 2.0: every class gets its own status from today's
+        # records (extra and moved classes are added to the list).
         classes = analytics.classes_on_day(
-            entries, info, marks, weekday=today.weekday()
+            entries, info, {}, weekday=today.weekday(),
+            day_records=analytics.attendance_records_on(records or [], today),
         )
         class_info = analytics.class_summary(classes)
 
@@ -414,4 +422,4 @@ def main():
 
 
 main()
-    
+
