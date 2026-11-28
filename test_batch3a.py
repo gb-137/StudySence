@@ -5,8 +5,10 @@ with ON DELETE NO ACTION, and the partial unique index on active
 subject names) and a recording fake of Streamlit. They exercise the REAL
 database/queries.py and the REAL page code, but NOT a real database.
 
-Usage:  TREE=/path/to/repo python3 test_batch3a.py          (all tests)
-        TREE=/path/to/repo python3 test_batch3a.py repro    (old-code repro)
+Usage:  python3 test_batch3a.py          (all tests)
+        python3 test_batch3a.py repro    (old-code repro)
+The code under test is the repository this file sits in. To test another
+copy of the repository, set TREE=/path/to/repo first.
 """
 import copy
 import os
@@ -18,7 +20,9 @@ from datetime import datetime, timedelta, timezone
 
 from dateutil import parser as dparser
 
-TREE = os.environ["TREE"]
+# The repository root is the folder that holds this file, wherever the tests
+# are launched from. TREE overrides it (to test another copy of the code).
+TREE = os.environ.get("TREE") or os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, TREE)
 
 CHILD_TABLES = ["timetable_entries", "study_sessions", "study_plans",
@@ -486,7 +490,7 @@ class SafeDelete(unittest.TestCase):
         self.assertIn("1 study session", msg)
         self.assertIn("2 study plans", msg)
         self.assertNotIn("assignment", msg)
-
+  
     def test_delete_succeeds_once_dependents_are_gone(self):
         db = new_db()
         s = mk_subject("Used")
@@ -786,4 +790,5 @@ if __name__ == "__main__":
         repro()
     else:
         unittest.main(argv=[sys.argv[0]], verbosity=2)
-      
+
+            
