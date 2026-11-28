@@ -10,7 +10,10 @@ and hands them to the functions below.
 Only data that really exists in the database is used:
     study_sessions     subject_id, started_at, duration_seconds
     study_plans        planned_date, status (planned, done, skipped)
-    attendance_records subject_id, status (present, absent, cancelled)
+    attendance_records subject_id, class_date, status (present, absent,
+                       cancelled), class_type (regular, extra), optional
+                       start_time / end_time, optional timetable_entry_id
+                       (Attendance 2.0: one record = one class)
     assignments        due_date, status (pending, in_progress, submitted),
                        priority (low, medium, high)
     subjects           name, color, target_attendance, weekly_goal_minutes,
@@ -37,6 +40,7 @@ DEFAULT_COLOR = "#888888"
 DEFAULT_TARGET = 75
 UNKNOWN_SUBJECT = "(unknown subject)"
 ATTENDANCE_STATUSES = ("present", "absent", "cancelled")
+ATTENDANCE_HELD = ("present", "absent")      # cancelled is never "held"
 ASSIGNMENT_STATUSES = ("pending", "in_progress", "submitted")
 PRIORITIES = ("low", "medium", "high")
 HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -270,20 +274,59 @@ def plan_summary(plans, first_day, today):
 # Attendance
 # ---------------------------------------------------------------------------
 
-def attendance_summary(records):
-    """{subject_id: {present, absent, cancelled, percent}} (all records)."""
-    stats = {}
+def counted_attendance(records):
+    """
+    The attendance records that count, each one class (Attendance 2.0).
+
+    Every distinct record counts once: timed or untimed (legacy), regular
+    or extra, scheduled or not. Nothing is guessed, merged or hidden. Only
+    two kinds of rows are left out: rows with an unknown status, and a
+    repeated copy of a record id that was already seen (so the same row
+    handed over twice is not counted twice). Rows without an id are kept.
+    """
+    seen = set()
+    kept = []
     for record in records:
-        status = record.get("status")
-        if status not in ATTENDANCE_STATUSES:
+        if record.get("status") not in ATTENDANCE_STATUSES:
             continue
+        record_id = record.get("id")
+        if record_id is not None:
+            if record_id in seen:
+                continue
+            seen.add(record_id)
+        kept.append(record)
+    return kept
+
+
+def attendance_summary(records):
+    """
+    {subject_id: {present, absent, cancelled, percent, held, extra_held,
+    untimed_held}} over all records (see counted_attendance).
+
+    present / absent / cancelled   number of records with that status
+    percent                        present / (present + absent), or None;
+                                   cancelled classes are not held
+    held                           present + absent
+    extra_held                     held records whose class_type is 'extra'
+    untimed_held                   held records without times (legacy)
+    """
+    stats = {}
+    for record in counted_attendance(records):
+        status = record["status"]
         item = stats.setdefault(
             str(record.get("subject_id")),
-            {"present": 0, "absent": 0, "cancelled": 0},
+            {"present": 0, "absent": 0, "cancelled": 0,
+             "extra_held": 0, "untimed_held": 0},
         )
         item[status] += 1
+        if status in ATTENDANCE_HELD:
+            if record.get("class_type") == "extra":
+                item["extra_held"] += 1
+            if record.get("start_time") is None:
+                item["untimed_held"] += 1
     for item in stats.values():
         item["percent"] = percentage(item["present"], item["absent"])
+        item["held"] = item["present"] + item["absent"]
     return stats
 
 
@@ -292,6 +335,16 @@ def attendance_overall(stats):
     present = sum(item["present"] for item in stats.values())
     absent = sum(item["absent"] for item in stats.values())
     return percentage(present, absent)
+
+
+def attendance_breakdown(stats):
+    """Totals over all subjects: held, cancelled, extra_held, untimed_held."""
+    return {
+        "held": sum(item["held"] for item in stats.values()),
+        "cancelled": sum(item["cancelled"] for item in stats.values()),
+        "extra_held": sum(item["extra_held"] for item in stats.values()),
+        "untimed_held": sum(item["untimed_held"] for item in stats.values()),
+    }
 
 
 def below_target(stats, info):
@@ -454,17 +507,51 @@ def attendance_on(records, day):
     return result
 
 
-def classes_on_day(entries, info, attendance_by_subject, weekday=None):
-    """
-    The day's timetable entries of ACTIVE subjects, earliest first, as
-    dictionaries: subject_id, name, color, start, end, room, type,
-    status, cancelled, marked.
+def attendance_records_on(records, day):
+    """The counted attendance records (see counted_attendance) for one day."""
+    return [
+        record for record in counted_attendance(records)
+        if parse_day(record.get("class_date")) == day
+    ]
 
-    A class is 'cancelled' when that subject's attendance for the day is
-    'cancelled'. 'marked' means present or absent. Entries of archived
-    subjects are left out. If `weekday` (0 = Monday) is given, entries
-    for other days are skipped too.
+
+def classes_on_day(entries, info, attendance_by_subject, weekday=None,
+                   day_records=None):
     """
+    The day's classes of ACTIVE subjects, earliest first, as dictionaries:
+    subject_id, name, color, start, end, room, type, status, cancelled,
+    marked, record, additional.
+
+    Without day_records (the original behaviour) only timetable entries
+    are listed, and an entry is 'cancelled' when that SUBJECT's attendance
+    for the day (attendance_by_subject) is 'cancelled'.
+
+    With day_records (that day's counted attendance records, Attendance
+    2.0) every class gets its own status:
+      * a timetable entry takes the record linked to it
+        (record.timetable_entry_id == entry id). With no linked record it
+        takes the subject's untimed (whole-day, legacy) record, as before.
+        Times are never used to guess a match.
+      * a record with times that matches no listed entry (an extra class,
+        or a regular class that was moved or never scheduled) is listed
+        as an additional class, with its own times. 'record' holds it and
+        'additional' is True.
+    'cancelled' classes are listed but never counted as held (see
+    class_summary). 'marked' means present or absent. Archived subjects
+    are left out. If `weekday` (0 = Monday) is given, entries for other
+    days are skipped too.
+    """
+    linked = {}      # timetable entry id -> record
+    untimed = {}     # subject id -> untimed record
+    if day_records is not None:
+        for record in day_records:
+            entry_id = record.get("timetable_entry_id")
+            if entry_id is not None:
+                linked.setdefault(str(entry_id), record)
+            if record.get("start_time") is None:
+                untimed.setdefault(str(record.get("subject_id")), record)
+    matched = set()          # id() of records already shown with an entry
+
     items = []
     for entry in entries:
         if weekday is not None and entry.get("day_of_week") != weekday:
@@ -473,7 +560,17 @@ def classes_on_day(entries, info, attendance_by_subject, weekday=None):
         subject = info.get(sid)
         if subject is None or subject["archived"]:
             continue
-        status = attendance_by_subject.get(sid)
+        if day_records is None:
+            status = attendance_by_subject.get(sid)
+        else:
+            record = None
+            if entry.get("id") is not None:
+                record = linked.get(str(entry.get("id")))
+            if record is not None:
+                matched.add(id(record))
+            else:
+                record = untimed.get(sid)
+            status = record.get("status") if record is not None else None
         items.append({
             "subject_id": sid,
             "name": subject["name"],
@@ -485,6 +582,31 @@ def classes_on_day(entries, info, attendance_by_subject, weekday=None):
             "status": status,
             "cancelled": status == "cancelled",
             "marked": status in ("present", "absent"),
+            "record": None,
+            "additional": False,
+        })
+
+    for record in day_records or []:
+        if record.get("start_time") is None or id(record) in matched:
+            continue
+        sid = str(record.get("subject_id"))
+        subject = info.get(sid)
+        if subject is None or subject["archived"]:
+            continue
+        status = record.get("status")
+        items.append({
+            "subject_id": sid,
+            "name": subject["name"],
+            "color": subject["color"],
+            "start": parse_clock(record.get("start_time")),
+            "end": parse_clock(record.get("end_time")),
+            "room": "",
+            "type": "extra" if record.get("class_type") == "extra" else "class",
+            "status": status,
+            "cancelled": status == "cancelled",
+            "marked": status in ATTENDANCE_HELD,
+            "record": record,
+            "additional": True,
         })
     items.sort(
         key=lambda item: (
@@ -496,20 +618,30 @@ def classes_on_day(entries, info, attendance_by_subject, weekday=None):
     return items
 
 
+
 def class_summary(classes):
     """
-    scheduled  classes that are NOT cancelled (cancelled ones never count)
+    scheduled  non-cancelled classes, including additional classes
     cancelled  classes cancelled today
-    subjects   subjects with at least one scheduled class
-    marked     of those subjects, how many have present/absent marked
+    subjects   subjects with at least one non-cancelled class
+    marked     subjects for which every non-cancelled class is marked
     """
     scheduled = [item for item in classes if not item["cancelled"]]
-    subjects = {item["subject_id"] for item in scheduled}
-    marked = {item["subject_id"] for item in scheduled if item["marked"]}
+    by_subject = {}
+
+    for item in scheduled:
+        sid = item["subject_id"]
+        by_subject.setdefault(sid, []).append(item)
+
+    marked = sum(
+        1 for subject_classes in by_subject.values()
+        if all(item["marked"] for item in subject_classes)
+    )
+
     return {
         "scheduled": len(scheduled),
         "cancelled": len(classes) - len(scheduled),
-        "subjects": len(subjects),
-        "marked": len(marked),
+        "subjects": len(by_subject),
+        "marked": marked,
     }
 
