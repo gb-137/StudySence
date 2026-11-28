@@ -66,9 +66,13 @@ class Query:
         self.rng = self.lim = self.count = self.payload = None
 
     def select(self, *cols, count=None):
-        self.op, self.count = "select", count
-        return self
-
+       # When chained after update(), delete(), or insert(),
+       # select() requests the affected rows; it must not
+       # turn the operation into an ordinary SELECT.
+       if self.op == "select":
+         self.count = count
+       return self
+ 
     def insert(self, row):
         self.op, self.payload = "insert", row
         return self
@@ -441,7 +445,7 @@ class DependencyCounts(unittest.TestCase):
         with self.assertRaises(queries.DatabaseError) as ctx:
             queries.count_subject_dependents(s["id"])
         self.assertIn("did not return a number", str(ctx.exception))
-
+        
     def test_count_query_failure_is_an_error(self):
         db = new_db()
         s = mk_subject("S")
@@ -587,8 +591,6 @@ class Archiving(unittest.TestCase):
             sessions, "Asia/Kolkata", date(2026, 11, 20), date(2026, 11, 28))
         self.assertEqual(per_subject, {s["id"]: 3600})
         self.assertEqual(analytics.subject_name(info, s["id"]), "Old Course (archived)")
-
-
 # ---------------------------- pages -----------------------------------
 class SubjectsPage(unittest.TestCase):
     @classmethod
@@ -697,7 +699,9 @@ class TimerHistory(unittest.TestCase):
         FST.log.clear()
         FST.buttons.clear()
         FST.pressed = set(pressed)
-        self.page.render_history({}, {}, "Asia/Kolkata")
+        # Like main(): the page also receives the ids of the active subjects.
+        active_ids = [str(s["id"]) for s in queries.list_subjects()]
+        self.page.render_history({}, {}, active_ids, "Asia/Kolkata")
 
     def _cards(self):
         return sum(1 for k, t in FST.log if k == "markdown" and "ss-card" in t)
@@ -791,4 +795,4 @@ if __name__ == "__main__":
     else:
         unittest.main(argv=[sys.argv[0]], verbosity=2)
 
-            
+                                    
