@@ -6,7 +6,11 @@ Subjects page: list, add, edit, archive/restore and delete subjects.
 Database access goes only through the existing functions in
 database/queries.py:
     list_subjects, add_subject, update_subject,
-    archive_subject, unarchive_subject, delete_subject
+    archive_subject, unarchive_subject, delete_subject,
+    count_subject_dependents, describe_dependents
+
+A subject can only be deleted when nothing uses it. Otherwise the page
+lists what uses it and recommends Archive, which keeps all history.
 
 No user_id is ever sent. The database fills it in from the login, and
 Row Level Security means each user only sees their own subjects.
@@ -347,14 +351,63 @@ def render_edit_form(subject):
 
 
 def render_delete_confirmation(subject):
-    """Ask 'are you sure?' before deleting a subject."""
+    """
+    Show what still uses the subject. Deleting is offered only when
+    nothing does; otherwise the page recommends Archive instead.
+    """
     sid = str(subject["id"])
     name = subject.get("name") or "this subject"
+    is_archived = bool(subject.get("is_archived"))
+
+    ok, counts = attempt(queries.count_subject_dependents, subject["id"])
+    if not ok:
+        # If we cannot check, we do not offer to delete.
+        st.error(counts)
+        if st.button("Close", key="close_delete_" + sid):
+            st.session_state.pop(CONFIRM_KEY, None)
+            st.rerun()
+        return
+
+    used_by = queries.describe_dependents(counts)
+
+    if used_by:
+        st.warning(
+            "'" + name + "' cannot be deleted because it is still used by:"
+        )
+        for part in used_by:
+            st.markdown("- " + part)
+        if is_archived:
+            st.info(
+                "This subject is already archived, so its history is kept. "
+                "Keep it archived."
+            )
+        else:
+            st.info(
+                "Archive it instead. It is hidden from your lists, and all "
+                "its sessions, plans, attendance, assignments and Analytics "
+                "history are kept. You can restore it any time."
+            )
+        archive_col, close_col = st.columns(2)
+        with archive_col:
+            if not is_archived and st.button(
+                "📦 Archive instead", key="archive_instead_" + sid,
+                type="primary",
+            ):
+                ok, result = attempt(queries.archive_subject, subject["id"])
+                st.session_state.pop(CONFIRM_KEY, None)
+                if ok:
+                    _flash("success", "Subject archived. Its history is kept.")
+                else:
+                    _flash("error", result)
+                st.rerun()
+        with close_col:
+            if st.button("Close", key="close_delete_" + sid):
+                st.session_state.pop(CONFIRM_KEY, None)
+                st.rerun()
+        return
+
     st.warning(
-        "Delete '" + name + "'? This cannot be undone. "
-        "If the subject already has timetable entries, study sessions or "
-        "other records, the database will refuse. In that case, use "
-        "Archive instead."
+        "Delete '" + name + "'? Nothing uses it, but this cannot be undone."
     )
     yes_col, no_col = st.columns(2)
     with yes_col:
