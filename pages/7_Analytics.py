@@ -297,6 +297,10 @@ def render_attendance_chart(stats, info):
     show_chart(fig)
 
 
+def plural_records(number):
+    return analytics.plural(number, "held record")
+
+
 def render_attendance(stats, info):
     ui.section_title("Attendance")
     if not stats:
@@ -312,9 +316,27 @@ def render_attendance(stats, info):
             ("Overall", analytics.percent_text(analytics.attendance_overall(stats)),
              "All subjects together"),
             ("Below target", str(len(low)), "Active subjects"),
-            ("Records", str(records), "All time"),
+            ("Records", str(records), "Every record, all time"),
         ]
     )
+    # Attendance 2.0: each record is one class. Cancelled classes are not
+    # held; extra classes are held classes like any other.
+    totals = analytics.attendance_breakdown(stats)
+    ui.metric_row(
+        [
+            ("Held classes", str(totals["held"]), "Present and absent"),
+            ("Extra classes", str(totals["extra_held"]), "Held, counted above"),
+            ("Cancelled classes", str(totals["cancelled"]), "Not counted as held"),
+        ]
+    )
+    if totals["untimed_held"]:
+        show_lines(
+            [
+                plural_records(totals["untimed_held"])
+                + " without class times (older records). Each counts as one class."
+            ],
+            small=True,
+        )
     render_attendance_chart(stats, info)
     waiting = [
         analytics.subject_name(info, sid)
