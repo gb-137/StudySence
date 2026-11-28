@@ -1,11 +1,9 @@
--- REFERENCE SNAPSHOT ONLY — DO NOT EXECUTE.
--- This file represents the combined database structure after migrations 001 and 002.
+-- =====================================================================
+-- REFERENCE SNAPSHOT ONLY — DO NOT EXECUTE. This file MUST NOT be run.
+-- This file represents the combined database structure after migrations 001, 002 and 003.
 -- For database setup, use the numbered migration files in database/migrations/.
--- Keep this snapshot updated whenever a new migration is added.the migrations were already run.
---
--- Rule: whenever a new migration is added, this file is updated
--- to include it.
--- Included migrations: 001, 002
+-- Keep this snapshot updated whenever a new migration is added.
+-- Included migrations: 001, 002, 003
 -- =====================================================================
 
 begin;
@@ -121,7 +119,8 @@ create table public.study_plans (
     on delete no action
 );
 
--- attendance_records: one record per subject per date
+-- attendance_records: one record per subject per date (the rule
+-- attendance_one_per_day below is kept; see PART 3 for the period columns)
 create table public.attendance_records (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid()
@@ -353,5 +352,55 @@ create policy assignments_update_own on public.assignments
 create policy assignments_delete_own on public.assignments
   for delete to authenticated
   using (user_id = (select auth.uid()));
+
+-- =====================================================================
+-- PART 3 (migration 003): attendance class periods (Attendance 2.0)
+-- Adds four columns, five CHECK constraints and three partial unique
+-- indexes to attendance_records. The old rule attendance_one_per_day
+-- (PART 1) is deliberately KEPT, so the database still allows only one
+-- record per subject per date until a later migration 004 removes it.
+-- No new grants, policies or triggers: those from PART 2 already cover
+-- the new columns.
+-- =====================================================================
+
+alter table public.attendance_records
+  add column class_type text not null default 'regular',
+  add column start_time time,
+  add column end_time time,
+  add column timetable_entry_id uuid;
+
+alter table public.attendance_records
+  add constraint attendance_class_type_valid
+    check (class_type in ('regular', 'extra')),
+
+  -- start and end are both present or both empty
+  add constraint attendance_times_together
+    check ((start_time is null) = (end_time is null)),
+
+  add constraint attendance_time_order
+    check (start_time is null or end_time > start_time),
+
+  -- an extra class must say when it happened
+  add constraint attendance_extra_has_times
+    check (class_type <> 'extra' or start_time is not null),
+
+  -- a timetable link only makes sense for a record with times
+  add constraint attendance_entry_has_times
+    check (timetable_entry_id is null or start_time is not null);
+
+-- At most one UNTIMED record per subject per date.
+create unique index attendance_one_untimed_uq
+  on public.attendance_records (user_id, subject_id, class_date)
+  where start_time is null;
+
+-- At most one TIMED record per subject, date and start time.
+create unique index attendance_one_timed_uq
+  on public.attendance_records (user_id, subject_id, class_date, start_time)
+  where start_time is not null;
+
+-- At most one record per timetable entry per date.
+create unique index attendance_one_per_entry_uq
+  on public.attendance_records (user_id, timetable_entry_id, class_date)
+  where timetable_entry_id is not null;
 
 commit;
